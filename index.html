@@ -991,6 +991,8 @@
     
     let screenPeer = null;           // Pre-connected Screen Peer
     let activeScreenCall = null;     // Secondary Screen WebRTC Call
+    let lastScreenAudioTrackId = null; // Prevent duplicate audio track attachment
+    let mqttClient = null;           // Single MQTT signaling client
 
     let unreadCount = 0;
     let isChatOpen = true;
@@ -1096,40 +1098,64 @@
 
         if (call.peer.includes('_scr_')) {
           // THIS IS A DEDICATED SCREEN SHARE CALL FROM PARTNER!
+          if (activeScreenCall && activeScreenCall !== call) {
+            try { activeScreenCall.close(); } catch (_) {}
+          }
           activeScreenCall = call;
-          call.answer(new MediaStream(), { sdpTransform: enhanceScreenShareSdp });
+          lastScreenAudioTrackId = null;
+          call.answer(new MediaStream());
           call.on('stream', (incomingScreenStream) => {
             console.log('[ScreenCall] Received remote screen stream! Video tracks:', incomingScreenStream.getVideoTracks().length, 'Audio tracks:', incomingScreenStream.getAudioTracks().length);
             
-            // 1. Play Video
-            screenVideo.srcObject = incomingScreenStream;
-            screenVideo.muted = true;
-            screenVideo.play().catch(e => console.warn('[Screen Video Play]', e));
+            // Show theater card BEFORE playing so browser doesn't suspend hidden <video>
+            handleRemoteScreenShareChange(true);
 
-            // 2. Play Audio directly if present
+            // 1. Play Video (avoid resetting srcObject if PeerJS fires stream event per track)
+            if (screenVideo.srcObject !== incomingScreenStream) {
+              screenVideo.srcObject = incomingScreenStream;
+            }
+            screenVideo.muted = true;
+            const tryPlayScreenVideo = () => {
+              screenVideo.play().catch(e => console.warn('[Screen Video Play]', e));
+            };
+            screenVideo.onloadedmetadata = tryPlayScreenVideo;
+            const vTracks = incomingScreenStream.getVideoTracks();
+            if (vTracks.length > 0) {
+              vTracks[0].onunmute = tryPlayScreenVideo;
+            }
+            tryPlayScreenVideo();
+
+            // 2. Play Audio cleanly once (deduplicated per track ID)
             const audioTracks = incomingScreenStream.getAudioTracks();
-            if (audioTracks.length > 0) {
+            if (audioTracks.length > 0 && audioTracks[0].id !== lastScreenAudioTrackId) {
+              lastScreenAudioTrackId = audioTracks[0].id;
               const remoteScreenAudio = document.getElementById('remoteScreenAudio');
-              remoteScreenAudio.srcObject = new MediaStream(audioTracks);
+              remoteScreenAudio.srcObject = new MediaStream([audioTracks[0]]);
+              remoteScreenAudio.muted = false;
+              remoteScreenAudio.volume = 1.0;
               remoteScreenAudio.play().catch(e => {
                 console.warn('[Screen Audio Play Blocked]', e);
                 document.getElementById('audioUnlock').style.display = 'block';
               });
             }
-
-            handleRemoteScreenShareChange(true);
           });
           call.on('close', () => {
-            handleRemoteScreenShareChange(false);
+            if (activeScreenCall === call) {
+              activeScreenCall = null;
+              handleRemoteScreenShareChange(false);
+            }
           });
         } else {
           // THIS IS THE PRIMARY WEBCAM + VOICE CALL
+          if (activeCall && activeCall !== call) {
+            try { activeCall.close(); } catch (_) {}
+          }
           partnerPeerId = call.peer;
           activeCall = call;
           call.answer(localStream);
           attachCallEvents(call);
 
-          if (isScreenSharing && screenStream) {
+          if (isScreenSharing && screenStream && (!activeScreenCall || !activeScreenCall.open)) {
             setTimeout(() => {
               dispatchScreenToPartner(call.peer);
             }, 1000);
@@ -1242,11 +1268,20 @@
     // 6. SIGNALING WITH DETERMINISTIC ROLE NEGOTIATION
     function startSignaling() {
       const topic = `us_app_v5/rooms/${roomId}`;
+      if (mqttClient && mqttClient.connected) {
+        announcePresence(mqttClient, topic);
+        return;
+      }
+      if (mqttClient) {
+        try { mqttClient.end(true); } catch (_) {}
+      }
+
       const client = mqtt.connect('wss://broker.emqx.io:8084/mqtt', {
         clientId: 'us_mqtt_' + myPeerId,
         clean: true,
         reconnectPeriod: 2500
       });
+      mqttClient = client;
 
       client.on('connect', () => {
         console.log('[MQTT] Connected to signaling channel:', topic);
@@ -1367,8 +1402,8 @@
                 const pt = fmtpMatch[1];
                 let params = fmtpMatch[2].replace(/;?\s*x-google-(min|start|max)-bitrate=\d+/g, '');
                 params = params
-                  ? `${params};x-google-start-bitrate=2500;x-google-max-bitrate=6000`
-                  : 'x-google-start-bitrate=2500;x-google-max-bitrate=6000';
+                  ? `${params};x-google-start-bitrate=800;x-google-max-bitrate=3500`
+                  : 'x-google-start-bitrate=800;x-google-max-bitrate=3500';
                 line = `a=fmtp:${pt} ${params}`;
               }
             }
@@ -1376,7 +1411,7 @@
             out.push(line);
 
             if (!insertedBandwidth && line.startsWith('c=')) {
-              out.push('b=AS:6000');
+              out.push('b=AS:3500');
               insertedBandwidth = true;
             }
           } else {
@@ -1404,17 +1439,16 @@
             params.encodings = [{}];
           }
           if (
-            params.degradationPreference === 'maintain-resolution' &&
-            params.encodings[0].maxBitrate === 6000000 &&
-            params.encodings[0].scaleResolutionDownBy === 1.0
+            params.degradationPreference === 'balanced' &&
+            params.encodings[0].maxBitrate === 3500000
           ) {
             return;
           }
-          params.degradationPreference = 'maintain-resolution';
-          params.encodings[0].maxBitrate = 6000000;
-          params.encodings[0].scaleResolutionDownBy = 1.0;
+          params.degradationPreference = 'balanced';
+          params.encodings[0].maxBitrate = 3500000;
+          delete params.encodings[0].scaleResolutionDownBy;
           await videoSender.setParameters(params);
-          console.log('[ScreenEncoder] Applied maintain-resolution & 6Mbps bitrate');
+          console.log('[ScreenEncoder] Applied balanced 1080p & 3.5Mbps bitrate');
         } catch (e) {
           console.warn('[ScreenEncoder] Could not apply parameters:', e);
         }
@@ -1433,6 +1467,19 @@
 
     function dispatchScreenToPartner(targetPeerId) {
       if (!screenStream || !targetPeerId) return;
+
+      // Avoid opening duplicate screen calls (prevents black-screen races & dual audio)
+      if (activeScreenCall && activeScreenCall.peer === targetPeerId) {
+        const pc = activeScreenCall.peerConnection;
+        const state = pc ? pc.connectionState : '';
+        if (activeScreenCall.open || (state && state !== 'closed' && state !== 'failed' && state !== 'disconnected')) {
+          return;
+        }
+      }
+      if (activeScreenCall) {
+        try { activeScreenCall.close(); } catch (_) {}
+        activeScreenCall = null;
+      }
 
       const startScreenCall = () => {
         console.log('[ScreenPeer] Calling partner with screen stream...');
@@ -1491,7 +1538,7 @@
       if (localStream && localStream.getAudioTracks().length > 0 && activeCall && activeCall.peerConnection) {
         const micTrack = localStream.getAudioTracks()[0];
         const sender = activeCall.peerConnection.getSenders().find(s => s.track && s.track.kind === 'audio');
-        if (sender) {
+        if (sender && sender.track !== micTrack) {
           sender.replaceTrack(micTrack);
           console.log("[AudioMixer] Restored original mic audio track.");
         }
@@ -1515,13 +1562,19 @@
     }
 
     function handleRemoteScreenShareChange(remoteIsSharing) {
+      const wasSharing = isRemoteScreenSharing;
       isRemoteScreenSharing = remoteIsSharing;
       if (remoteIsSharing) {
-        showToast('Partner started screen sharing 🖥️🔊');
+        if (!wasSharing) showToast('Partner started screen sharing 🖥️🔊');
       } else {
-        showToast('Partner stopped screen sharing');
+        if (wasSharing) showToast('Partner stopped screen sharing');
         screenVideo.srcObject = null;
-        document.getElementById('remoteScreenAudio').srcObject = null;
+        lastScreenAudioTrackId = null;
+        const rScreenAudio = document.getElementById('remoteScreenAudio');
+        if (rScreenAudio) {
+          rScreenAudio.pause();
+          rScreenAudio.srcObject = null;
+        }
       }
       updateTheaterLayout();
     }
@@ -1578,31 +1631,34 @@
         try {
           showToast('🎬 NetMirror/Movies ke liye: "Chrome Tab" chunein aur "Share tab audio" ON rakhein!');
 
-          // Enhanced constraints with fallback for crisp, high-resolution screen streaming
+          // Enhanced constraints for crisp 1080p YouTube / Netflix / Movie streaming
           try {
             screenStream = await navigator.mediaDevices.getDisplayMedia({
               video: {
                 cursor: "always",
-                width: { ideal: 1920, max: 3840 },
-                height: { ideal: 1080, max: 2160 },
-                frameRate: { ideal: 30, max: 60 }
+                width: { ideal: 1920, max: 1920 },
+                height: { ideal: 1080, max: 1080 },
+                frameRate: { ideal: 30, max: 30 }
               },
               audio: {
                 echoCancellation: false,
                 noiseSuppression: false,
                 autoGainControl: false,
                 suppressLocalAudioPlayback: false
-              }
+              },
+              selfBrowserSurface: "exclude",
+              surfaceSwitching: "include"
             });
           } catch (e1) {
+            if (e1 && (e1.name === 'NotAllowedError' || e1.name === 'AbortError')) throw e1;
             console.warn("[Screen] Standard options failed, falling back:", e1);
             screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
           }
 
-          // Prioritize detail/resolution so shared screen text & video never turn blurry
+          // Smooth motion hint + 3.5Mbps bitrate keeps YouTube/Netflix crisp without black-screen stalls
           const vTrack = screenStream.getVideoTracks()[0];
           if (vTrack && 'contentHint' in vTrack) {
-            vTrack.contentHint = 'detail';
+            vTrack.contentHint = 'motion';
           }
 
           // Check if audio track was included
@@ -1613,31 +1669,24 @@
             showToast('Screen sharing started with Audio 🖥️🔊');
           }
 
-          // Show screen locally on the Big Screen Card
+          isScreenSharing = true;
+          btn.classList.add('active-screen');
+
+          // Show theater card BEFORE playing so local preview never stalls hidden
+          updateTheaterLayout();
           screenVideo.srcObject = screenStream;
           screenVideo.muted = true;
           try { await screenVideo.play(); } catch (_) {}
 
-          isScreenSharing = true;
-          btn.classList.add('active-screen');
-
-          // 1. Mix Screen Audio into primary call for zero-latency audio
-          if (hasAudio) {
-            mixScreenAudioIntoPrimaryCall();
-          }
-
-          // 2. Call partner with dedicated screen stream
+          // Send screen video + screen audio ONLY on dedicated screen call (prevents dual audio)
           if (partnerPeerId) {
             dispatchScreenToPartner(partnerPeerId);
           }
 
-          // 3. Notify partner via DataChannel
+          // Notify partner via DataChannel
           if (activeDataConn && activeDataConn.open) {
             activeDataConn.send({ type: 'screenshare_state', isSharing: true });
           }
-
-          // 4. Update Theater Layout
-          updateTheaterLayout();
 
           // Handle when user clicks browser's native "Stop Sharing" floating bar
           vTrack.onended = () => {
